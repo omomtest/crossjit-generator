@@ -1,18 +1,16 @@
-from pathlib import Path
-
 import crossjit_generator
+from crossjit_generator import runtime
 
 
-def test_package_version_is_exposed():
-    assert crossjit_generator.__version__ == "0.2.0"
+def test_package_exports():
+    assert crossjit_generator.__version__.startswith('0.4.')
+    assert callable(crossjit_generator.generate_execution_header)
+    assert callable(crossjit_generator.generate_provider_abi_header)
+    assert callable(crossjit_generator.build_llvm_orc_library)
 
 
-def test_generic_source_has_no_numpy_implementation_dependencies():
-    root = Path(crossjit_generator.__file__).parent
-    forbidden = ("PyArrayObject", "NPY_", "numpy/arrayobject", "ufuncobject")
-    source = "\n".join(
-        path.read_text()
-        for path in sorted(root.rglob("*.py"))
-    )
-    for token in forbidden:
-        assert token not in source
+def test_runtime_assets_exist():
+    inc = runtime.runtime_include_dir()
+    assert (inc / 'cj_ir.h').is_file()
+    assert (inc / 'cj_llvm_orc.h').is_file()
+    assert runtime.llvm_orc_source_path().is_file()

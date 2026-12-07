@@ -1,38 +1,17 @@
-# CrossJIT Generator
+# CrossJIT Generator (v4)
 
-> Status: Reference / non-normative.
->
-> The only normative CrossJIT v3 specification is defined by
-> [crossjit_v3.md](../crossjit_v3.md).
-> If this document conflicts with those files, the normative specification takes precedence.
+CrossJIT Generator is the **Provider-neutral execution synthesizer, shared tiered runtime, and declarative ABI v5 generator** for CrossJIT extensions.
 
-CrossJIT Generator is a build-time framework for synthesizing Provider-owned
-execution implementations from Host-proven regions.  It does not form Host
-regions, reinterpret Host proofs, or own Provider domain semantics.
+In v4, legacy build-time static C template enumeration and offline `DecisionDB` calibration are retired in favor of three focused, reusable components:
 
-The first reference pipeline is:
+1. **Layer 1 — Stage & Ownership Planner (`crossjit_generator.execution`)**:
+   Emits `generated_crossjit_execution.h` (`CjExecutionDescription`, `CjExecutionPlan`, `cj_synthesize_plan`, `cj_execute_plan`) for provider-neutral topological scheduling, last-use private buffer reuse, and safe cleanup on `MISS`/`ERROR` (used by PyRoaring and multi-stage native backends).
+2. **Layer 2 — Shared Tiered Runtime (`crossjit_generator.runtime`)**:
+   Ships the standalone, Python/NumPy-free DAG IR (`cj_ir.h`) and Tier-B LLVM ORC runtime SIMD compiler (`cj_llvm_orc.h` / `cj_llvm_orc.c`), plus `build_llvm_orc_library()` for compiling `libcrossjit_llvm`.
+3. **Minimal Declarative ABI Generator (`crossjit_generator.abi`)**:
+   Synthesizes deterministic C11 ABI v5 registration boilerplate (`PyJitProviderKey` table, `recognize()`, `project_semantics()`, and `PyJitProviderSpec` wiring) from a concise declarative Python `ProviderAbiSpec`.
 
-```text
-Provider atomic recipes (Q_P)
-+ runtime specialization contract (C_P)
-+ Host region/proof (R_H, Pi_H)
-        ↓
-ElementwiseIR
-        ↓
-ElementwiseOptimizer
-        ↓
-Candidate
-        ↓
-C backend
-        ↓
-generated C/H compiled by the ordinary Provider build
-```
-
-Generation is offline/build-time only.  Runtime compilation and LLVM are out
-of scope.  Provider-specific adapters and recipes, including NumPy recipes,
-remain in their Provider repositories.
-
-Run the tests from this repository with:
+## Running Tests
 
 ```bash
 python -m pytest
