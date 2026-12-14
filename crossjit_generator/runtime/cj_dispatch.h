@@ -44,6 +44,10 @@ typedef struct CjKernelExecCtx {
     intptr_t size;
     void *backend_fn;              /* compiled native code pointer for this slot */
     void *user_data;               /* optional Provider-specific context */
+    uint8_t allow_out_alias;       /* 1 if an input aliases out (Loop-over-DAG accumulation) */
+    uint8_t loop_carried_input;    /* 0: none; >=1: input slot (val-1) is scalar PHI */
+    uint8_t is_reduction;          /* 1: write final loop-carried PHI to out[0] only */
+    uint8_t is_scalar_ordered;     /* 1: strict scalar iteration order (no cross-iter SIMD) */
 } CjKernelExecCtx;
 
 /* Unified kernel calling convention across all optimization tiers.
@@ -57,6 +61,10 @@ typedef struct {
     uint32_t contig_mask;
     uint8_t out_contig;
     uint8_t is_2d;
+    uint8_t allow_out_alias;
+    uint8_t loop_carried_input;
+    uint8_t is_reduction;
+    uint8_t is_scalar_ordered;
 } CjDispatchSlot;
 
 typedef struct {
@@ -221,7 +229,8 @@ cj_dispatch_execute(
         }
         uint8_t cur_out_contig =
             (ctx->ndim == 0 || ctx->out_strides[inner_axis] == ctx->elem_bytes) ? 1 : 0;
-        uint8_t want_2d = (ctx->ndim == 2 && compile_2d != NULL) ? 1 : 0;
+        uint8_t want_2d = (ctx->ndim == 2 && compile_2d != NULL &&
+                           ctx->loop_carried_input == 0 && !ctx->is_scalar_ordered) ? 1 : 0;
 
         /* Fast path: polymorphic IC lookup. */
         if (dt->tier_state == 1) {
@@ -230,7 +239,11 @@ cj_dispatch_execute(
                 if (e->scalar_mask == cur_scalar_mask &&
                     e->contig_mask == cur_contig_mask &&
                     e->out_contig == cur_out_contig &&
-                    e->is_2d == want_2d) {
+                    e->is_2d == want_2d &&
+                    e->allow_out_alias == ctx->allow_out_alias &&
+                    e->loop_carried_input == ctx->loop_carried_input &&
+                    e->is_reduction == ctx->is_reduction &&
+                    e->is_scalar_ordered == ctx->is_scalar_ordered) {
                     ctx->backend_fn = e->backend_fn;
                     int ok = e->exec_fn(ctx);
                     if (ok && tierb_hit_counter != NULL) {
@@ -240,9 +253,13 @@ cj_dispatch_execute(
                 }
             }
         }
-        else if (++dt->exec_count < CJ_DISPATCH_PROMOTE_THRESHOLD) {
-            ctx->backend_fn = NULL;
-            return baseline_fn(ctx);
+        else {
+            uint32_t step = (ctx->size >= 4096) ? 4u : 1u;
+            dt->exec_count += step;
+            if (dt->exec_count < CJ_DISPATCH_PROMOTE_THRESHOLD) {
+                ctx->backend_fn = NULL;
+                return baseline_fn(ctx);
+            }
         }
 
         /* Promote / specialize via Tier-B LLVM ORC if available. */
@@ -250,7 +267,8 @@ cj_dispatch_execute(
             dt->tier_state = 2;
         }
         else if (compile_1d != NULL || compile_2d != NULL) {
-            want_2d = (ctx->ndim == 2 && compile_2d != NULL) ? 1 : 0;
+            want_2d = (ctx->ndim == 2 && compile_2d != NULL &&
+                       ctx->loop_carried_input == 0 && !ctx->is_scalar_ordered) ? 1 : 0;
             CjTierBKernelKey key;
             memset(&key, 0, sizeof(key));
             memcpy(key.nodes, ctx->nodes, (size_t)ctx->node_count * sizeof(key.nodes[0]));
@@ -262,6 +280,10 @@ cj_dispatch_execute(
             key.contig_input_mask = cur_contig_mask;
             key.out_is_contig = cur_out_contig;
             key.is_2d = want_2d;
+            key.allow_out_alias = ctx->allow_out_alias;
+            key.loop_carried_input = ctx->loop_carried_input;
+            key.is_reduction = ctx->is_reduction;
+            key.is_scalar_ordered = ctx->is_scalar_ordered;
 
             void *fn = want_2d ? (void *)compile_2d(&key) :
                        (compile_1d != NULL ? (void *)compile_1d(&key) : NULL);
@@ -278,6 +300,10 @@ cj_dispatch_execute(
                 dt->ic[slot].contig_mask = cur_contig_mask;
                 dt->ic[slot].out_contig = cur_out_contig;
                 dt->ic[slot].is_2d = want_2d;
+                dt->ic[slot].allow_out_alias = ctx->allow_out_alias;
+                dt->ic[slot].loop_carried_input = ctx->loop_carried_input;
+                dt->ic[slot].is_reduction = ctx->is_reduction;
+                dt->ic[slot].is_scalar_ordered = ctx->is_scalar_ordered;
                 dt->tier_state = 1;
 
                 ctx->backend_fn = fn;
@@ -295,6 +321,103 @@ cj_dispatch_execute(
 
     ctx->backend_fn = NULL;
     return baseline_fn(ctx);
+}
+
+/* Resolve (and if ready, lazily compile) a Tier-B 1D row function pointer
+ * for hoisted multi-statement loop dispatch without executing it. */
+static inline CjTierBRowFn
+cj_dispatch_resolve_tierb_1d(
+    CjDispatchTable *dt,
+    const CjKernelExecCtx *ctx,
+    int (*ensure_tierb_loaded)(void),
+    CjTierBCompileFn compile_1d)
+{
+    if (dt == NULL || dt->tier_state == 2 || compile_1d == NULL) {
+        return NULL;
+    }
+    int inner_axis = ctx->ndim > 0 ? (int)ctx->ndim - 1 : 0;
+    uint32_t cur_scalar_mask = 0;
+    uint32_t cur_contig_mask = 0;
+    for (uint8_t i = 0; i < ctx->input_count; i++) {
+        intptr_t st = ctx->ndim > 0 ?
+            ctx->input_strides[(size_t)i * (size_t)ctx->stride_row_len + inner_axis] : 0;
+        if (st == 0) {
+            cur_scalar_mask |= (1u << i);
+        }
+        else if (st == ctx->elem_bytes) {
+            cur_contig_mask |= (1u << i);
+        }
+    }
+    uint8_t cur_out_contig =
+        (ctx->ndim == 0 || ctx->out_strides[inner_axis] == ctx->elem_bytes) ? 1 : 0;
+
+    if (dt->tier_state == 1) {
+        for (uint8_t slot = 0; slot < dt->ic_count; slot++) {
+            const CjDispatchSlot *e = &dt->ic[slot];
+            if (e->scalar_mask == cur_scalar_mask &&
+                e->contig_mask == cur_contig_mask &&
+                e->out_contig == cur_out_contig &&
+                e->is_2d == 0 &&
+                e->allow_out_alias == ctx->allow_out_alias &&
+                e->loop_carried_input == ctx->loop_carried_input &&
+                e->is_reduction == ctx->is_reduction &&
+                e->is_scalar_ordered == ctx->is_scalar_ordered) {
+                return (CjTierBRowFn)e->backend_fn;
+            }
+        }
+    }
+    else {
+        uint32_t step = (ctx->size >= 4096) ? 4u : 1u;
+        dt->exec_count += step;
+        if (dt->exec_count < CJ_DISPATCH_PROMOTE_THRESHOLD) {
+            return NULL;
+        }
+    }
+
+    if (ensure_tierb_loaded != NULL && !ensure_tierb_loaded()) {
+        dt->tier_state = 2;
+        return NULL;
+    }
+    CjTierBKernelKey key;
+    memset(&key, 0, sizeof(key));
+    memcpy(key.nodes, ctx->nodes, (size_t)ctx->node_count * sizeof(key.nodes[0]));
+    key.node_count = ctx->node_count;
+    key.input_count = ctx->input_count;
+    key.output_slot = ctx->output_slot;
+    key.dtype_kind = ctx->dtype_kind;
+    key.scalar_mask = cur_scalar_mask;
+    key.contig_input_mask = cur_contig_mask;
+    key.out_is_contig = cur_out_contig;
+    key.is_2d = 0;
+    key.allow_out_alias = ctx->allow_out_alias;
+    key.loop_carried_input = ctx->loop_carried_input;
+    key.is_reduction = ctx->is_reduction;
+    key.is_scalar_ordered = ctx->is_scalar_ordered;
+
+    CjTierBRowFn fn = compile_1d(&key);
+    if (fn != NULL) {
+        uint8_t slot = dt->ic_next % CJ_DISPATCH_IC_SIZE;
+        dt->ic_next++;
+        if (dt->ic_count < CJ_DISPATCH_IC_SIZE) {
+            dt->ic_count++;
+        }
+        dt->ic[slot].exec_fn = cj_kernel_exec_tierb_1d;
+        dt->ic[slot].backend_fn = (void *)fn;
+        dt->ic[slot].scalar_mask = cur_scalar_mask;
+        dt->ic[slot].contig_mask = cur_contig_mask;
+        dt->ic[slot].out_contig = cur_out_contig;
+        dt->ic[slot].is_2d = 0;
+        dt->ic[slot].allow_out_alias = ctx->allow_out_alias;
+        dt->ic[slot].loop_carried_input = ctx->loop_carried_input;
+        dt->ic[slot].is_reduction = ctx->is_reduction;
+        dt->ic[slot].is_scalar_ordered = ctx->is_scalar_ordered;
+        dt->tier_state = 1;
+        return fn;
+    }
+    if (dt->ic_count == 0) {
+        dt->tier_state = 2;
+    }
+    return NULL;
 }
 
 #ifdef __cplusplus

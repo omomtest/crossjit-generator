@@ -25,7 +25,6 @@
 #include "cj_llvm_orc.h"
 
 #define CJ_TIERB_CACHE_CAP 512
-#define CJ_TIERB_LOOP_CACHE_CAP 64
 
 typedef struct {
     int occupied;
@@ -34,20 +33,12 @@ typedef struct {
     void *fn;
 } CjTierBCacheEntry;
 
-typedef struct {
-    int occupied;
-    uint64_t hash;
-    CjTierBLoopKey key;
-    CjTierBLoopRecFn fn;
-} CjTierBLoopCacheEntry;
-
 static pthread_mutex_t g_tierb_mutex = PTHREAD_MUTEX_INITIALIZER;
 static LLVMOrcLLJITRef g_lljit = NULL;
 static LLVMTargetMachineRef g_tm = NULL;
 static int g_init_attempted = 0;
 static uint64_t g_fn_counter = 0;
 static CjTierBCacheEntry g_cache[CJ_TIERB_CACHE_CAP];
-static CjTierBLoopCacheEntry g_loop_cache[CJ_TIERB_LOOP_CACHE_CAP];
 static CjTierBStats g_stats = {0};
 
 static uint64_t
@@ -95,6 +86,16 @@ cj_tierb_ensure_init(void)
         LLVMConsumeError(err);
         g_lljit = NULL;
         return 0;
+    }
+    /* Expose host process libm symbols (exp/expf/tanh/tanhf) to ORC JITDylib. */
+    LLVMOrcDefinitionGeneratorRef dlsg = NULL;
+    err = LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
+        &dlsg, LLVMOrcLLJITGetGlobalPrefix(g_lljit), NULL, NULL);
+    if (err == NULL && dlsg != NULL) {
+        LLVMOrcJITDylibAddGenerator(LLVMOrcLLJITGetMainJITDylib(g_lljit), dlsg);
+    }
+    else if (err != NULL) {
+        LLVMConsumeError(err);
     }
     char *triple = LLVMGetDefaultTargetTriple();
     char *cpu = LLVMGetHostCPUName();
@@ -192,6 +193,33 @@ cj_emit_op(LLVMModuleRef mod, LLVMBuilderRef b, uint8_t dtype_kind,
             LLVMTypeRef fn_ty = LLVMIntrinsicGetType(LLVMGetModuleContext(mod), id, &ty, 1);
             LLVMValueRef args[2] = { lv, rv };
             return LLVMBuildCall2(b, fn_ty, decl, args, 2, "max");
+        }
+        case CJ_OP_EXP:
+        case CJ_OP_TANH: {
+            LLVMTypeRef ty = LLVMTypeOf(lv);
+            int is_vec = (LLVMGetTypeKind(ty) == LLVMVectorTypeKind);
+            LLVMTypeRef elem_ty = is_vec ? LLVMGetElementType(ty) : ty;
+            const char *sym = (op == CJ_OP_EXP)
+                ? (dtype_kind == CJ_DTYPE_F32 ? "expf" : "exp")
+                : (dtype_kind == CJ_DTYPE_F32 ? "tanhf" : "tanh");
+            LLVMTypeRef fn_ty = LLVMFunctionType(elem_ty, &elem_ty, 1, 0);
+            LLVMValueRef decl = LLVMGetNamedFunction(mod, sym);
+            if (decl == NULL) {
+                decl = LLVMAddFunction(mod, sym, fn_ty);
+            }
+            if (!is_vec) {
+                return LLVMBuildCall2(b, fn_ty, decl, &lv, 1, sym);
+            }
+            unsigned vf = LLVMGetVectorSize(ty);
+            LLVMTypeRef i32_ty = LLVMInt32TypeInContext(LLVMGetModuleContext(mod));
+            LLVMValueRef res_vec = LLVMGetUndef(ty);
+            for (unsigned lane = 0; lane < vf; lane++) {
+                LLVMValueRef idx = LLVMConstInt(i32_ty, lane, 0);
+                LLVMValueRef el = LLVMBuildExtractElement(b, lv, idx, "mext");
+                LLVMValueRef r = LLVMBuildCall2(b, fn_ty, decl, &el, 1, sym);
+                res_vec = LLVMBuildInsertElement(b, res_vec, r, idx, "mins");
+            }
+            return res_vec;
         }
         default: return NULL;
     }
@@ -396,6 +424,92 @@ cj_emit_inner_loop(
     return ok;
 }
 
+static int
+cj_emit_scalar_ordered_loop(
+    LLVMContextRef ctx, LLVMModuleRef mod, LLVMBuilderRef b, LLVMValueRef fn,
+    const CjTierBKernelKey *key,
+    LLVMTypeRef elem_ty, LLVMTypeRef i64_ty, LLVMTypeRef i8_ty,
+    LLVMValueRef *row_ptrs, LLVMValueRef *stride_vals, LLVMValueRef *scalar_vals,
+    LLVMValueRef out_ptr, LLVMValueRef out_stride_val, LLVMValueRef p_size,
+    LLVMBasicBlockRef pred_bb, LLVMBasicBlockRef done_bb)
+{
+    LLVMValueRef c_zero = LLVMConstInt(i64_ty, 0, 0);
+    LLVMValueRef c_one = LLVMConstInt(i64_ty, 1, 0);
+    int has_lc = (key->loop_carried_input != 0 &&
+                  key->loop_carried_input <= key->input_count);
+    uint8_t lc_slot = has_lc ? (uint8_t)(key->loop_carried_input - 1) : 0;
+    LLVMValueRef init_lc = has_lc ?
+        LLVMBuildLoad2(b, elem_ty, row_ptrs[lc_slot], "lc.init") : NULL;
+
+    LLVMBasicBlockRef bb_cond = LLVMAppendBasicBlockInContext(ctx, fn, "so.cond");
+    LLVMBasicBlockRef bb_body = LLVMAppendBasicBlockInContext(ctx, fn, "so.body");
+    LLVMBasicBlockRef bb_fin  = LLVMAppendBasicBlockInContext(ctx, fn, "so.fin");
+    LLVMBuildBr(b, bb_cond);
+
+    LLVMPositionBuilderAtEnd(b, bb_cond);
+    LLVMValueRef k = LLVMBuildPhi(b, i64_ty, "so.k");
+    LLVMValueRef lc_phi = has_lc ? LLVMBuildPhi(b, elem_ty, "lc.phi") : NULL;
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntSLT, k, p_size, "so.cmp"), bb_body, bb_fin);
+
+    LLVMPositionBuilderAtEnd(b, bb_body);
+    LLVMValueRef sslots[CJ_MAX_SLOTS];
+    memset(sslots, 0, sizeof(sslots));
+    for (uint8_t in = 0; in < key->input_count; in++) {
+        if (has_lc && in == lc_slot) {
+            sslots[in] = lc_phi;
+        }
+        else if (key->scalar_mask & (1u << in)) {
+            sslots[in] = scalar_vals[in];
+        }
+        else if (key->contig_input_mask & (1u << in)) {
+            LLVMValueRef gep = LLVMBuildInBoundsGEP2(b, elem_ty, row_ptrs[in], &k, 1, "sop");
+            sslots[in] = LLVMBuildLoad2(b, elem_ty, gep, "sold");
+        }
+        else {
+            LLVMValueRef off = LLVMBuildMul(b, k, stride_vals[in], "sooff");
+            LLVMValueRef gep = LLVMBuildGEP2(b, i8_ty, row_ptrs[in], &off, 1, "sogp");
+            sslots[in] = LLVMBuildLoad2(b, elem_ty, gep, "sogld");
+        }
+    }
+    int ok = 1;
+    for (uint8_t n = 0; n < key->node_count; n++) {
+        LLVMValueRef res = cj_emit_op(
+            mod, b, key->dtype_kind, key->nodes[n].op,
+            sslots[key->nodes[n].left], sslots[key->nodes[n].right]);
+        if (res == NULL) { ok = 0; break; }
+        sslots[key->nodes[n].output] = res;
+    }
+    LLVMValueRef out_val = ok ? sslots[key->output_slot] : init_lc;
+    if (ok && !key->is_reduction) {
+        if (key->out_is_contig) {
+            LLVMValueRef gep = LLVMBuildInBoundsGEP2(b, elem_ty, out_ptr, &k, 1, "sostp");
+            LLVMBuildStore(b, out_val, gep);
+        }
+        else {
+            LLVMValueRef off = LLVMBuildMul(b, k, out_stride_val, "sostoff");
+            LLVMValueRef gep = LLVMBuildGEP2(b, i8_ty, out_ptr, &off, 1, "sostgp");
+            LLVMBuildStore(b, out_val, gep);
+        }
+    }
+    LLVMValueRef k_next = LLVMBuildAdd(b, k, c_one, "so.knext");
+    LLVMBuildBr(b, bb_cond);
+
+    LLVMValueRef k_in[2] = { c_zero, k_next };
+    LLVMBasicBlockRef k_bb[2] = { pred_bb, bb_body };
+    LLVMAddIncoming(k, k_in, k_bb, 2);
+    if (has_lc) {
+        LLVMValueRef lc_in[2] = { init_lc, out_val };
+        LLVMAddIncoming(lc_phi, lc_in, k_bb, 2);
+    }
+
+    LLVMPositionBuilderAtEnd(b, bb_fin);
+    if (ok && has_lc && key->is_reduction) {
+        LLVMBuildStore(b, lc_phi, out_ptr);
+    }
+    LLVMBuildBr(b, done_bb);
+    return ok;
+}
+
 static void *
 cj_compile_kernel(const CjTierBKernelKey *key)
 {
@@ -445,7 +559,7 @@ cj_compile_kernel(const CjTierBKernelKey *key)
             LLVMAddAttributeAtIndex(fn, 1, LLVMCreateEnumAttribute(ctx, readonly_kind, 0));
             LLVMAddAttributeAtIndex(fn, 2, LLVMCreateEnumAttribute(ctx, readonly_kind, 0));
         }
-        if (noalias_kind) {
+        if (noalias_kind && !key->allow_out_alias) {
             LLVMAddAttributeAtIndex(fn, 3, LLVMCreateEnumAttribute(ctx, noalias_kind, 0));
         }
     }
@@ -458,7 +572,7 @@ cj_compile_kernel(const CjTierBKernelKey *key)
             LLVMAddAttributeAtIndex(fn, 2, LLVMCreateEnumAttribute(ctx, readonly_kind, 0));
             LLVMAddAttributeAtIndex(fn, 3, LLVMCreateEnumAttribute(ctx, readonly_kind, 0));
         }
-        if (noalias_kind) {
+        if (noalias_kind && !key->allow_out_alias) {
             LLVMAddAttributeAtIndex(fn, 4, LLVMCreateEnumAttribute(ctx, noalias_kind, 0));
         }
     }
@@ -501,7 +615,14 @@ cj_compile_kernel(const CjTierBKernelKey *key)
     int ok = 1;
     LLVMBasicBlockRef bb_exit = LLVMAppendBasicBlockInContext(ctx, fn, "exit");
 
-    if (!key->is_2d) {
+    if (!key->is_2d && (key->loop_carried_input != 0 || key->is_scalar_ordered)) {
+        ok = cj_emit_scalar_ordered_loop(
+            ctx, mod, b, fn, key, elem_ty, i64_ty, i8_ty,
+            base_ptrs, in_strides, scalar_vals,
+            LLVMGetParam(fn, 2), LLVMGetParam(fn, 3), LLVMGetParam(fn, 4),
+            bb_entry, bb_exit);
+    }
+    else if (!key->is_2d) {
         ok = cj_emit_inner_loop(
             ctx, mod, b, fn, key, elem_ty, vec_ty, i64_ty, i8_ty, i32_ty,
             vf, elem_bytes, base_ptrs, in_strides, scalar_vals, scalar_splats,
@@ -637,104 +758,99 @@ cj_tierb_get_or_compile_2d(const CjTierBKernelKey *key)
     return (CjTierB2DFn)cj_tierb_lookup_or_compile(key);
 }
 
-/* Opt 3: Compile counted-loop recurrence/update kernels via LLVM 21 ORC. */
-static CjTierBLoopRecFn
-cj_compile_loop_kernel(const CjTierBLoopKey *key)
+/* Phase 4.2: Compile a unified mixed graph (CJ_STEP_EXT_CALL for BLAS/native
+ * libraries + CJ_STEP_KERNEL for fused CjKernelNode DAGs) into a single LLVM
+ * native CjGraphFn. */
+CjGraphFn
+cj_tierb_compile_graph(const CjGraphStepDesc *steps, uint8_t step_count)
 {
+    if (steps == NULL || step_count == 0 || step_count > CJ_MAX_GRAPH_STEPS) {
+        return NULL;
+    }
     if (!cj_tierb_ensure_init()) return NULL;
+
+    void *kernel_fns[CJ_MAX_GRAPH_STEPS] = {0};
+    for (uint8_t s = 0; s < step_count; s++) {
+        if (steps[s].kind == CJ_STEP_KERNEL) {
+            kernel_fns[s] = cj_tierb_lookup_or_compile(&steps[s].kernel);
+            if (kernel_fns[s] == NULL) {
+                return NULL;
+            }
+        }
+        else if (steps[s].kind != CJ_STEP_EXT_CALL) {
+            return NULL;
+        }
+    }
+
+    pthread_mutex_lock(&g_tierb_mutex);
     uint64_t t0 = cj_now_ns();
     LLVMContextRef ctx = LLVMContextCreate();
     LLVMOrcThreadSafeContextRef ts_ctx =
         LLVMOrcCreateNewThreadSafeContextFromLLVMContext(ctx);
     char mod_name[64], fn_name[64];
     uint64_t id = ++g_fn_counter;
-    snprintf(mod_name, sizeof(mod_name), "cj_lmod_%llu", (unsigned long long)id);
-    snprintf(fn_name, sizeof(fn_name), "cj_lfn_%llu", (unsigned long long)id);
+    snprintf(mod_name, sizeof(mod_name), "cj_gmod_%llu", (unsigned long long)id);
+    snprintf(fn_name, sizeof(fn_name), "cj_graph_%llu", (unsigned long long)id);
 
     LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(mod_name, ctx);
     LLVMTypeRef i8_ty = LLVMInt8TypeInContext(ctx);
+    LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx);
     LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx);
     LLVMTypeRef ptr_ty = LLVMPointerTypeInContext(ctx, 0);
     LLVMTypeRef void_ty = LLVMVoidTypeInContext(ctx);
-    LLVMTypeRef f64_ty = LLVMDoubleTypeInContext(ctx);
-    LLVMTypeRef elem_ty = (key->dtype_kind == CJ_DTYPE_F32) ?
-        LLVMFloatTypeInContext(ctx) : f64_ty;
 
-    /* void fn(void *base, const void *src, i64 step_off, i64 src_step_off, i64 len, double c) */
-    LLVMTypeRef ptys[6] = { ptr_ty, ptr_ty, i64_ty, i64_ty, i64_ty, f64_ty };
-    LLVMValueRef fn = LLVMAddFunction(mod, fn_name, LLVMFunctionType(void_ty, ptys, 6, 0));
-    LLVMBasicBlockRef bb_entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
-    LLVMBasicBlockRef bb_cond  = LLVMAppendBasicBlockInContext(ctx, fn, "cond");
-    LLVMBasicBlockRef bb_body  = LLVMAppendBasicBlockInContext(ctx, fn, "body");
-    LLVMBasicBlockRef bb_exit  = LLVMAppendBasicBlockInContext(ctx, fn, "exit");
+    LLVMTypeRef gfn_ty = LLVMFunctionType(i32_ty, &ptr_ty, 1, 0);
+    LLVMValueRef fn = LLVMAddFunction(mod, fn_name, gfn_ty);
 
+    LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+    LLVMBasicBlockRef bb_fail = LLVMAppendBasicBlockInContext(ctx, fn, "fail");
     LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
-    LLVMPositionBuilderAtEnd(b, bb_entry);
-    LLVMValueRef p_base = LLVMGetParam(fn, 0);
-    LLVMValueRef p_src = LLVMGetParam(fn, 1);
-    LLVMValueRef p_step = LLVMGetParam(fn, 2);
-    LLVMValueRef p_src_step = LLVMGetParam(fn, 3);
-    LLVMValueRef p_len = LLVMGetParam(fn, 4);
-    LLVMValueRef p_c = LLVMGetParam(fn, 5);
-    LLVMValueRef c_val = (key->dtype_kind == CJ_DTYPE_F32) ?
-        LLVMBuildFPTrunc(b, p_c, elem_ty, "cf") : p_c;
+    LLVMPositionBuilderAtEnd(b, bb);
 
-    LLVMValueRef init_prev = NULL;
-    if (key->kind == 0 && key->unit_contig_prev) {
-        LLVMValueRef neg1 = LLVMConstInt(i64_ty, (unsigned long long)-1, 1);
-        LLVMValueRef p_prev = LLVMBuildGEP2(b, elem_ty, p_base, &neg1, 1, "p.prev");
-        init_prev = LLVMBuildLoad2(b, elem_ty, p_prev, "prev0");
-    }
-    LLVMBuildBr(b, bb_cond);
+    LLVMValueRef p_steps = LLVMGetParam(fn, 0);
+    LLVMTypeRef ext_fn_ty = LLVMFunctionType(i32_ty, &ptr_ty, 1, 0);
+    LLVMTypeRef row_ptys[5] = { ptr_ty, ptr_ty, ptr_ty, i64_ty, i64_ty };
+    LLVMTypeRef row_fn_ty = LLVMFunctionType(void_ty, row_ptys, 5, 0);
 
-    LLVMPositionBuilderAtEnd(b, bb_cond);
-    LLVMValueRef k = LLVMBuildPhi(b, i64_ty, "k");
-    LLVMValueRef prev_phi = (init_prev != NULL) ? LLVMBuildPhi(b, elem_ty, "prev") : NULL;
-    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntSLT, k, p_len, "cmp"), bb_body, bb_exit);
-
-    LLVMPositionBuilderAtEnd(b, bb_body);
-    LLVMValueRef next_prev = NULL;
-    if (key->kind == 0 && key->unit_contig_prev) {
-        LLVMValueRef dp = LLVMBuildInBoundsGEP2(b, elem_ty, p_base, &k, 1, "dp");
-        LLVMValueRef dv = LLVMBuildLoad2(b, elem_ty, dp, "dv");
-        LLVMValueRef sum = LLVMBuildFAdd(b, dv, prev_phi, "sum");
-        next_prev = LLVMBuildFDiv(b, sum, c_val, "res");
-        LLVMBuildStore(b, next_prev, dp);
-    }
-    else {
-        LLVMValueRef doff = LLVMBuildMul(b, k, p_step, "doff");
-        LLVMValueRef dp = LLVMBuildGEP2(b, i8_ty, p_base, &doff, 1, "dp");
-        LLVMValueRef dv = LLVMBuildLoad2(b, elem_ty, dp, "dv");
-        LLVMValueRef res = NULL;
-        if (key->kind == 0) {
-            LLVMValueRef soff = LLVMBuildMul(b, k, p_src_step, "soff");
-            LLVMValueRef sp = LLVMBuildGEP2(b, i8_ty, p_src, &soff, 1, "sp");
-            LLVMValueRef sv = LLVMBuildLoad2(b, elem_ty, sp, "sv");
-            res = LLVMBuildFDiv(b, LLVMBuildFAdd(b, dv, sv, "sum"), c_val, "res");
-        }
-        else if (key->kind == 1) {
-            res = cj_emit_op(mod, b, key->dtype_kind, key->op, dv, c_val);
+    for (uint8_t s = 0; s < step_count; s++) {
+        size_t base_off = (size_t)s * sizeof(CjGraphStepRuntime);
+        if (steps[s].kind == CJ_STEP_EXT_CALL) {
+            LLVMValueRef fn_off = LLVMConstInt(i64_ty, base_off + offsetof(CjGraphStepRuntime, ext_fn), 0);
+            LLVMValueRef arg_off = LLVMConstInt(i64_ty, base_off + offsetof(CjGraphStepRuntime, ext_args), 0);
+            LLVMValueRef fn_ptr = LLVMBuildLoad2(
+                b, ptr_ty, LLVMBuildGEP2(b, i8_ty, p_steps, &fn_off, 1, "efp"), "efn");
+            LLVMValueRef arg_ptr = LLVMBuildLoad2(
+                b, ptr_ty, LLVMBuildGEP2(b, i8_ty, p_steps, &arg_off, 1, "eap"), "earg");
+            LLVMValueRef rc = LLVMBuildCall2(b, ext_fn_ty, fn_ptr, &arg_ptr, 1, "erc");
+            LLVMBasicBlockRef bb_next = LLVMAppendBasicBlockInContext(ctx, fn, "step.next");
+            LLVMValueRef ok_cmp = LLVMBuildICmp(
+                b, LLVMIntNE, rc, LLVMConstInt(i32_ty, 0, 0), "eok");
+            LLVMBuildCondBr(b, ok_cmp, bb_next, bb_fail);
+            LLVMPositionBuilderAtEnd(b, bb_next);
         }
         else {
-            LLVMValueRef soff = LLVMBuildMul(b, k, p_src_step, "soff");
-            LLVMValueRef sp = LLVMBuildGEP2(b, i8_ty, p_src, &soff, 1, "sp");
-            LLVMValueRef sv = LLVMBuildLoad2(b, elem_ty, sp, "sv");
-            res = cj_emit_op(mod, b, key->dtype_kind, key->op, dv, sv);
-        }
-        if (res != NULL) LLVMBuildStore(b, res, dp);
-    }
-    LLVMValueRef k_next = LLVMBuildAdd(b, k, LLVMConstInt(i64_ty, 1, 0), "k.next");
-    LLVMBuildBr(b, bb_cond);
-    LLVMValueRef k_in[2] = { LLVMConstInt(i64_ty, 0, 0), k_next };
-    LLVMBasicBlockRef k_bb[2] = { bb_entry, bb_body };
-    LLVMAddIncoming(k, k_in, k_bb, 2);
-    if (prev_phi != NULL) {
-        LLVMValueRef p_in[2] = { init_prev, next_prev };
-        LLVMAddIncoming(prev_phi, p_in, k_bb, 2);
-    }
+            LLVMValueRef in_off = LLVMConstInt(i64_ty, base_off + offsetof(CjGraphStepRuntime, inputs), 0);
+            LLVMValueRef st_off = LLVMConstInt(i64_ty, base_off + offsetof(CjGraphStepRuntime, strides), 0);
+            LLVMValueRef out_off = LLVMConstInt(i64_ty, base_off + offsetof(CjGraphStepRuntime, out), 0);
+            LLVMValueRef ost_off = LLVMConstInt(i64_ty, base_off + offsetof(CjGraphStepRuntime, out_stride), 0);
+            LLVMValueRef sz_off = LLVMConstInt(i64_ty, base_off + offsetof(CjGraphStepRuntime, size), 0);
 
-    LLVMPositionBuilderAtEnd(b, bb_exit);
-    LLVMBuildRetVoid(b);
+            LLVMValueRef kargs[5];
+            kargs[0] = LLVMBuildLoad2(b, ptr_ty, LLVMBuildGEP2(b, i8_ty, p_steps, &in_off, 1, "kin"), "in");
+            kargs[1] = LLVMBuildLoad2(b, ptr_ty, LLVMBuildGEP2(b, i8_ty, p_steps, &st_off, 1, "kst"), "st");
+            kargs[2] = LLVMBuildLoad2(b, ptr_ty, LLVMBuildGEP2(b, i8_ty, p_steps, &out_off, 1, "kout"), "out");
+            kargs[3] = LLVMBuildLoad2(b, i64_ty, LLVMBuildGEP2(b, i8_ty, p_steps, &ost_off, 1, "kost"), "ost");
+            kargs[4] = LLVMBuildLoad2(b, i64_ty, LLVMBuildGEP2(b, i8_ty, p_steps, &sz_off, 1, "ksz"), "sz");
+
+            LLVMValueRef kaddr = LLVMConstInt(i64_ty, (uint64_t)(uintptr_t)kernel_fns[s], 0);
+            LLVMValueRef kfn = LLVMBuildIntToPtr(b, kaddr, ptr_ty, "kfn");
+            LLVMBuildCall2(b, row_fn_ty, kfn, kargs, 5, "");
+        }
+    }
+    LLVMBuildRet(b, LLVMConstInt(i32_ty, 1, 0));
+
+    LLVMPositionBuilderAtEnd(b, bb_fail);
+    LLVMBuildRet(b, LLVMConstInt(i32_ty, 0, 0));
     LLVMDisposeBuilder(b);
 
     cj_run_opt_passes(mod);
@@ -742,50 +858,25 @@ cj_compile_loop_kernel(const CjTierBLoopKey *key)
     LLVMOrcDisposeThreadSafeContext(ts_ctx);
     LLVMOrcJITDylibRef jd = LLVMOrcLLJITGetMainJITDylib(g_lljit);
     LLVMErrorRef err = LLVMOrcLLJITAddLLVMIRModule(g_lljit, jd, ts_mod);
-    if (err != NULL) { LLVMConsumeError(err); g_stats.compile_failures++; return NULL; }
+    if (err != NULL) {
+        LLVMConsumeError(err);
+        g_stats.compile_failures++;
+        pthread_mutex_unlock(&g_tierb_mutex);
+        return NULL;
+    }
     LLVMOrcExecutorAddress addr = 0;
     err = LLVMOrcLLJITLookup(g_lljit, &addr, fn_name);
     if (err != NULL || addr == 0) {
         if (err != NULL) LLVMConsumeError(err);
         g_stats.compile_failures++;
+        pthread_mutex_unlock(&g_tierb_mutex);
         return NULL;
     }
     uint64_t t1 = cj_now_ns();
     g_stats.compiled_kernels++;
     if (t1 >= t0) g_stats.compile_time_ns += (t1 - t0);
-    return (CjTierBLoopRecFn)(uintptr_t)addr;
-}
-
-CjTierBLoopRecFn
-cj_tierb_get_or_compile_loop(const CjTierBLoopKey *key)
-{
-    if (key == NULL) return NULL;
-    pthread_mutex_lock(&g_tierb_mutex);
-    uint64_t h = cj_hash_bytes(key, sizeof(*key));
-    uint32_t mask = CJ_TIERB_LOOP_CACHE_CAP - 1;
-    uint32_t idx = (uint32_t)h & mask;
-    for (uint32_t probe = 0; probe < CJ_TIERB_LOOP_CACHE_CAP; probe++) {
-        CjTierBLoopCacheEntry *e = &g_loop_cache[(idx + probe) & mask];
-        if (!e->occupied) {
-            CjTierBLoopRecFn fn = cj_compile_loop_kernel(key);
-            e->occupied = 1;
-            e->hash = h;
-            e->key = *key;
-            e->fn = fn;
-            pthread_mutex_unlock(&g_tierb_mutex);
-            return fn;
-        }
-        if (e->hash == h && memcmp(&e->key, key, sizeof(*key)) == 0) {
-            g_stats.cache_hits++;
-            CjTierBLoopRecFn fn = e->fn;
-            pthread_mutex_unlock(&g_tierb_mutex);
-            return fn;
-        }
-    }
-    /* Cache full: fall back gracefully rather than leaking unbounded LLVM modules. */
-    g_stats.compile_failures++;
     pthread_mutex_unlock(&g_tierb_mutex);
-    return NULL;
+    return (CjGraphFn)(uintptr_t)addr;
 }
 
 void

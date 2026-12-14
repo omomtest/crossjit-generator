@@ -24,8 +24,9 @@ def _sample_spec() -> ProviderAbiSpec:
     return ProviderAbiSpec(
         prefix='sample_cj',
         provider_name='sample',
-        abi_version=5,
+        abi_version=8,
         supports_single_node_regions=True,
+        supports_store_fusion=True,
         operations=(
             OperationSpec(
                 name='bit_or',
@@ -62,13 +63,10 @@ def _sample_spec() -> ProviderAbiSpec:
             prepare_region='sample_prepare',
             lower_guards='sample_lower_guards',
             lower_region='sample_lower_region',
-            run_guards='sample_run_guards',
-            run_region='sample_run_region',
+            execute='sample_execute',
             destroy_contract='sample_destroy_contract',
             destroy_guard_plan='sample_destroy_guard_plan',
             destroy_exec_plan='sample_destroy_exec_plan',
-            run_guarded_region='sample_run_guarded',
-            run_store_region='sample_run_store',
         ),
     )
 
@@ -78,11 +76,12 @@ def test_declarative_abi_generation_deterministic():
     h1 = generate_provider_abi_header(spec)
     h2 = generate_provider_abi_header(spec)
     assert h1 == h2
-    assert '#define SAMPLE_CJ_ABI_VERSION 5u' in h1
+    assert '#define SAMPLE_CJ_ABI_VERSION 8u' in h1
     assert '#define SAMPLE_CJ_KEY_COUNT 4u' in h1
     assert 'SAMPLE_CJ_SEM_BIT_OR = 1,' in h1
     assert 'SAMPLE_CJ_SEM_CUSTOM_FN = 4,' in h1
-    assert 'spec->run_store_region = sample_run_store;' in h1
+    assert 'spec->execute = sample_execute;' in h1
+    assert 'spec->supports_store_fusion = 1;' in h1
     assert 'spec->supports_single_node_regions = 1;' in h1
 
 
@@ -92,11 +91,18 @@ def test_declarative_abi_validation():
     with pytest.raises(ValueError):
         OperationSpec(name='bad-name', kind='binary', left_type_expr='t', right_type_expr='t')
     with pytest.raises(ValueError):
-        ProviderCallbacks(
-            prepare_region='a', lower_guards='b', lower_region='c',
-            run_guards='d', run_region='e', destroy_contract='f',
-            destroy_guard_plan='g', destroy_exec_plan='h',
-            prepare_counted_loop='p',  # missing run_counted_loop & destroy_loop_plan
+        ProviderAbiSpec(
+            prefix='bad_cj',
+            provider_name='bad',
+            operations=(
+                OperationSpec(name='op', kind='unary', op_expr='1', left_type_expr='t'),
+            ),
+            callbacks=ProviderCallbacks(
+                prepare_region='a', lower_guards='b', lower_region='c',
+                execute='d', destroy_contract='f',
+                destroy_guard_plan='g', destroy_exec_plan='h',
+            ),
+            supports_counted_loops=True,  # missing prepare_loop
         )
 
 
@@ -107,7 +113,7 @@ def test_generated_abi_header_compiles_against_cpython_jit_h(tmp_path):
     workspace = Path(__file__).resolve().parents[2]
     install_inc = workspace / 'build' / 'install-v4' / 'include' / 'python3.16'
     if not (install_inc / 'cpython' / 'jit.h').is_file():
-        pytest.skip('CPython ABI v5 headers not built at build/install-v4')
+        pytest.skip('CPython ABI v8 headers not built at build/install-v4')
 
     hdr = tmp_path / 'generated_sample_abi.h'
     hdr.write_text(generate_provider_abi_header(_sample_spec()))
@@ -120,13 +126,10 @@ def test_generated_abi_header_compiles_against_cpython_jit_h(tmp_path):
         'static PyJitResult sample_prepare(const PyJitRegionView *r, PyJitPrepareResult *res) { (void)r; (void)res; return PYJIT_RESULT_MISS; }\n'
         'static PyJitResult sample_lower_guards(const PyJitSpecializationView *s, PyJitGuardPlan **p) { (void)s; (void)p; return PYJIT_RESULT_MISS; }\n'
         'static PyJitResult sample_lower_region(const PyJitSpecializationView *s, PyJitExecPlan **p) { (void)s; (void)p; return PYJIT_RESULT_MISS; }\n'
-        'static PyJitResult sample_run_guards(PyJitGuardPlan *p, PyObject *const *in, Py_ssize_t n) { (void)p; (void)in; (void)n; return PYJIT_RESULT_MISS; }\n'
-        'static PyJitResult sample_run_region(PyJitExecPlan *p, PyObject *const *in, Py_ssize_t n, PyObject **out) { (void)p; (void)in; (void)n; (void)out; return PYJIT_RESULT_MISS; }\n'
+        'static PyJitResult sample_execute(PyJitExecPlan *p, const PyJitExecRequest *req) { (void)p; (void)req; return PYJIT_RESULT_MISS; }\n'
         'static void sample_destroy_contract(void *c) { (void)c; }\n'
         'static void sample_destroy_guard_plan(PyJitGuardPlan *p) { (void)p; }\n'
         'static void sample_destroy_exec_plan(PyJitExecPlan *p) { (void)p; }\n'
-        'static PyJitResult sample_run_guarded(PyJitGuardPlan *g, PyJitExecPlan *p, PyObject *const *in, Py_ssize_t n, PyJitResult *gs, PyObject **out) { (void)g; (void)p; (void)in; (void)n; (void)gs; (void)out; return PYJIT_RESULT_MISS; }\n'
-        'static PyJitResult sample_run_store(PyJitGuardPlan *g, PyJitExecPlan *p, PyObject *const *in, Py_ssize_t n, const PyJitStoreTarget *t, PyJitResult *gs) { (void)g; (void)p; (void)in; (void)n; (void)t; (void)gs; return PYJIT_RESULT_MISS; }\n'
         '#include "generated_sample_abi.h"\n'
         'int check_build(void) {\n'
         '    PyJitProviderKey keys[SAMPLE_CJ_KEY_COUNT];\n'

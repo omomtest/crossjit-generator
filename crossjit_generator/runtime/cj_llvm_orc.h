@@ -29,14 +29,10 @@ typedef void (*CjTierB2DFn)(
     intptr_t outer_size,
     intptr_t inner_size);
 
-/* Counted-loop native kernel compiled by Tier-B LLVM ORC (Opt 3). */
-typedef void (*CjTierBLoopRecFn)(
-    void *base_ptr,
-    const void *src_ptr,
-    intptr_t step_off,
-    intptr_t src_step_off,
-    intptr_t len,
-    double const_val);
+/* External native C operation invoked from an LLVM-compiled graph step
+ * (e.g., BLAS cblas_dgemm, Accelerate, or Roaring native C API).
+ * Returns 1 on success, 0 on fallback/miss. */
+typedef int (*CjExtCallFn)(void *args);
 
 typedef struct {
     CjKernelNode nodes[CJ_MAX_NODES];
@@ -48,14 +44,37 @@ typedef struct {
     uint32_t contig_input_mask; /* bit i: inner_stride[i] == elem_size */
     uint8_t out_is_contig;      /* 1: out_stride == elem_size */
     uint8_t is_2d;              /* 1: 2D sunk-outer-loop kernel (Opt 4) */
+    uint8_t allow_out_alias;    /* 1: an input may alias out (Loop-over-DAG / in-place) */
+    uint8_t loop_carried_input; /* 0: none; >=1: input slot (val-1) is scalar PHI */
+    uint8_t is_reduction;       /* 1: write final loop-carried PHI to out[0] only */
+    uint8_t is_scalar_ordered;  /* 1: strict scalar iteration order (no cross-iter SIMD) */
 } CjTierBKernelKey;
 
+typedef enum {
+    CJ_STEP_KERNEL   = 1, /* Fused CjKernelNode DAG */
+    CJ_STEP_EXT_CALL = 2, /* External native C library call (BLAS / Roaring) */
+} CjGraphStepKind;
+
+#define CJ_MAX_GRAPH_STEPS 8u
+
 typedef struct {
-    uint8_t kind;               /* 0=affine_rec_add_div, 1=single_op_const, 2=single_op_src */
-    uint8_t dtype_kind;         /* 0=f64, 1=f32 */
-    uint8_t op;                 /* CjPrimitiveOpcode */
-    uint8_t unit_contig_prev;   /* 1: step_off == elem && src == base - elem */
-} CjTierBLoopKey;
+    uint8_t kind;            /* CjGraphStepKind */
+    CjTierBKernelKey kernel; /* used when kind == CJ_STEP_KERNEL */
+} CjGraphStepDesc;
+
+typedef struct {
+    CjExtCallFn ext_fn;          /* used when kind == CJ_STEP_EXT_CALL */
+    void *ext_args;
+    const void *const *inputs;   /* used when kind == CJ_STEP_KERNEL */
+    const intptr_t *strides;
+    void *out;
+    intptr_t out_stride;
+    intptr_t size;
+} CjGraphStepRuntime;
+
+/* Unified LLVM-compiled mixed graph (external BLAS/native calls + fused SIMD kernels).
+ * Returns 1 on success, 0 if an external step requested fallback. */
+typedef int (*CjGraphFn)(const CjGraphStepRuntime *steps);
 
 typedef struct {
     uint64_t compiled_kernels;
@@ -67,7 +86,7 @@ typedef struct {
 /* Exported symbols resolved via dlopen() from libcrossjit_llvm.dylib/.so */
 typedef CjTierBRowFn (*CjTierBCompileFn)(const CjTierBKernelKey *key);
 typedef CjTierB2DFn (*CjTierBCompile2DFn)(const CjTierBKernelKey *key);
-typedef CjTierBLoopRecFn (*CjTierBCompileLoopFn)(const CjTierBLoopKey *key);
+typedef CjGraphFn (*CjTierBCompileGraphFn)(const CjGraphStepDesc *steps, uint8_t step_count);
 typedef void (*CjTierBGetStatsFn)(CjTierBStats *out);
 
 #ifdef __cplusplus

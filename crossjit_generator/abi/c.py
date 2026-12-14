@@ -33,102 +33,126 @@ def generate_provider_abi_header(spec: ProviderAbiSpec) -> str:
         f'static inline size_t',
         f'{p}_fill_provider_keys(PyJitProviderKey *keys)',
         '{',
-    ])
-
-    for idx, (_, op) in enumerate(resolved):
-        lines.extend([
-            f'    memset(&keys[{idx}], 0, sizeof(keys[{idx}]));',
-            f'    keys[{idx}].kind = {op.c_key_kind};',
-            f'    keys[{idx}].operation = {op.op_expr};',
-            f'    keys[{idx}].left_type = {op.left_type_expr};',
-            f'    keys[{idx}].right_type = {op.right_type_expr};',
-            f'    keys[{idx}].callable = {op.callable_expr};',
-        ])
-
-    lines.extend([
-        f'    return {P}_KEY_COUNT;',
-        '}',
-        '',
-        'static inline PyJitResult',
-        f'{p}_recognize(const PyJitRecognizeRequest *request, PyJitRecognition *result)',
-        '{',
-        '    if (request == NULL || result == NULL) {',
-        '        return PYJIT_RESULT_MISS;',
-        '    }',
-    ])
-
-    for sid, op in resolved:
-        conds = [
-            f'request->kind == {op.c_operation_kind}',
-            f'request->result_count == {op.result_count}',
-        ]
-        if not op.allow_keywords:
-            conds.append('!request->has_keywords')
-        if op.effective_operand_count is not None:
-            conds.append(f'request->operand_count == {op.effective_operand_count}')
-        if op.kind in ('binary', 'compare'):
-            conds.append(f'request->operation == ({op.op_expr})')
-            conds.append(
-                f'PyJit_ValueGetExactType(request->operands[0]) == ({op.left_type_expr})'
-            )
-            conds.append(
-                f'PyJit_ValueGetExactType(request->operands[1]) == ({op.right_type_expr})'
-            )
-        elif op.kind == 'unary':
-            conds.append(f'request->operation == ({op.op_expr})')
-            conds.append(
-                f'PyJit_ValueGetExactType(request->operands[0]) == ({op.left_type_expr})'
-            )
-        elif op.kind == 'callable':
-            conds.append(f'request->callable == ({op.callable_expr})')
-
-        joined = ' &&\n        '.join(conds)
-        lines.extend([
-            f'    if ({joined}) {{',
-            f'        result->semantic_id = {P}_SEM_{op.name.upper()};',
-            '        return PYJIT_RESULT_HIT;',
-            '    }',
-        ])
-
-    lines.extend([
-        '    return PYJIT_RESULT_MISS;',
-        '}',
-        '',
-        'static inline PyJitResult',
-        f'{p}_project_semantics(const PyJitRecognizeRequest *request,',
-        '    const PyJitRecognition *recognition, PyJitSemanticSummary *summary)',
-        '{',
-        '    (void)request;',
-        '    if (recognition == NULL || summary == NULL) {',
-        '        return PYJIT_RESULT_MISS;',
-        '    }',
-        '    memset(summary, 0, sizeof(*summary));',
-        '    summary->struct_size = sizeof(*summary);',
-        '    switch (recognition->semantic_id) {',
+        '    size_t count = 0;',
     ])
 
     for _, op in resolved:
-        s = op.summary
-        lines.extend([
-            f'    case {P}_SEM_{op.name.upper()}:',
-            f'        summary->mutation = {s.c_mutation};',
-            f'        summary->result_alias = {s.c_result_alias};',
-            f'        summary->materialization = {s.c_materialization};',
-            f'        summary->replayability = {s.c_replayability};',
-            f'        summary->may_raise = {1 if s.may_raise else 0};',
-            f'        summary->may_call_host = {1 if s.may_call_host else 0};',
-            f'        summary->may_release_gil = {1 if s.may_release_gil else 0};',
-            f'        summary->exact_result_type = {s.exact_result_type_expr};',
-            '        return PYJIT_RESULT_HIT;',
-        ])
+        if op.kind == 'callable':
+            lines.extend([
+                f'    if (({op.callable_expr}) != NULL) {{',
+                '        memset(&keys[count], 0, sizeof(keys[count]));',
+                f'        keys[count].kind = {op.c_key_kind};',
+                f'        keys[count].callable = {op.callable_expr};',
+                '        count++;',
+                '    }',
+            ])
+        else:
+            lines.extend([
+                '    memset(&keys[count], 0, sizeof(keys[count]));',
+                f'    keys[count].kind = {op.c_key_kind};',
+                f'    keys[count].operation = {op.op_expr};',
+                f'    keys[count].left_type = {op.left_type_expr};',
+                f'    keys[count].right_type = {op.right_type_expr};',
+                '    count++;',
+            ])
 
-    cb = spec.callbacks
     lines.extend([
-        '    default:',
-        '        return PYJIT_RESULT_MISS;',
-        '    }',
+        '    return count;',
         '}',
         '',
+    ])
+
+    cb = spec.callbacks
+    if cb.recognize is None:
+        lines.extend([
+            'static inline PyJitResult',
+            f'{p}_recognize(const PyJitRecognizeRequest *request, PyJitRecognition *result)',
+            '{',
+            '    if (request == NULL || result == NULL) {',
+            '        return PYJIT_RESULT_MISS;',
+            '    }',
+        ])
+
+        for sid, op in resolved:
+            conds = [
+                f'request->kind == {op.c_operation_kind}',
+                f'request->result_count == {op.result_count}',
+            ]
+            if not op.allow_keywords:
+                conds.append('!request->has_keywords')
+            if op.effective_operand_count is not None:
+                conds.append(f'request->operand_count == {op.effective_operand_count}')
+            if op.kind in ('binary', 'compare'):
+                conds.append(f'request->operation == ({op.op_expr})')
+                conds.append(
+                    f'PyJit_ValueGetExactType(request->operands[0]) == ({op.left_type_expr})'
+                )
+                conds.append(
+                    f'PyJit_ValueGetExactType(request->operands[1]) == ({op.right_type_expr})'
+                )
+            elif op.kind == 'unary':
+                conds.append(f'request->operation == ({op.op_expr})')
+                conds.append(
+                    f'PyJit_ValueGetExactType(request->operands[0]) == ({op.left_type_expr})'
+                )
+            elif op.kind == 'callable':
+                conds.append(f'request->callable == ({op.callable_expr})')
+
+            joined = ' &&\n        '.join(conds)
+            lines.extend([
+                f'    if ({joined}) {{',
+                f'        result->semantic_id = {P}_SEM_{op.name.upper()};',
+                '        return PYJIT_RESULT_HIT;',
+                '    }',
+            ])
+
+        lines.extend([
+            '    return PYJIT_RESULT_MISS;',
+            '}',
+            '',
+        ])
+
+    if cb.project_semantics is None:
+        lines.extend([
+            'static inline PyJitResult',
+            f'{p}_project_semantics(const PyJitRecognizeRequest *request,',
+            '    const PyJitRecognition *recognition, PyJitSemanticSummary *summary)',
+            '{',
+            '    (void)request;',
+            '    if (recognition == NULL || summary == NULL) {',
+            '        return PYJIT_RESULT_MISS;',
+            '    }',
+            '    memset(summary, 0, sizeof(*summary));',
+            '    summary->struct_size = sizeof(*summary);',
+            '    switch (recognition->semantic_id) {',
+        ])
+
+        for _, op in resolved:
+            s = op.summary
+            lines.extend([
+                f'    case {P}_SEM_{op.name.upper()}:',
+                f'        summary->mutation = {s.c_mutation};',
+                f'        summary->result_alias = {s.c_result_alias};',
+                f'        summary->materialization = {s.c_materialization};',
+                f'        summary->replayability = {s.c_replayability};',
+                f'        summary->may_raise = {1 if s.may_raise else 0};',
+                f'        summary->may_call_host = {1 if s.may_call_host else 0};',
+                f'        summary->may_release_gil = {1 if s.may_release_gil else 0};',
+                f'        summary->exact_result_type = {s.exact_result_type_expr};',
+                '        return PYJIT_RESULT_HIT;',
+            ])
+
+        lines.extend([
+            '    default:',
+            '        return PYJIT_RESULT_MISS;',
+            '    }',
+            '}',
+            '',
+        ])
+
+    rec_fn = cb.recognize or f'{p}_recognize'
+    proj_fn = cb.project_semantics or f'{p}_project_semantics'
+    lines.extend([
         'static inline void',
         f'{p}_build_provider_spec(PyJitProviderSpec *spec,',
         '    const PyJitProviderKey *keys, size_t key_count)',
@@ -139,27 +163,21 @@ def generate_provider_abi_header(spec: ProviderAbiSpec) -> str:
         f'    spec->name = "{spec.provider_name}";',
         '    spec->keys = keys;',
         '    spec->key_count = key_count;',
-        f'    spec->recognize = {p}_recognize;',
-        f'    spec->project_semantics = {p}_project_semantics;',
+        f'    spec->recognize = {rec_fn};',
+        f'    spec->project_semantics = {proj_fn};',
         f'    spec->prepare_region = {cb.prepare_region};',
         f'    spec->lower_guards = {cb.lower_guards};',
         f'    spec->lower_region = {cb.lower_region};',
-        f'    spec->run_guards = {cb.run_guards};',
-        f'    spec->run_region = {cb.run_region};',
+        f'    spec->prepare_loop = {cb.prepare_loop or "NULL"};',
+        f'    spec->execute = {cb.execute};',
+        f'    spec->resolve_subscript = {cb.resolve_subscript or "NULL"};',
         f'    spec->destroy_contract = {cb.destroy_contract};',
         f'    spec->destroy_guard_plan = {cb.destroy_guard_plan};',
         f'    spec->destroy_exec_plan = {cb.destroy_exec_plan};',
-        f'    spec->run_guarded_region = {cb.run_guarded_region or "NULL"};',
         f'    spec->supports_single_node_regions = {1 if spec.supports_single_node_regions else 0};',
+        f'    spec->supports_store_fusion = {1 if spec.supports_store_fusion else 0};',
+        f'    spec->supports_counted_loops = {1 if spec.supports_counted_loops else 0};',
     ])
-
-    if spec.abi_version >= 5:
-        lines.extend([
-            f'    spec->run_store_region = {cb.run_store_region or "NULL"};',
-            f'    spec->prepare_counted_loop = {cb.prepare_counted_loop or "NULL"};',
-            f'    spec->run_counted_loop = {cb.run_counted_loop or "NULL"};',
-            f'    spec->destroy_loop_plan = {cb.destroy_loop_plan or "NULL"};',
-        ])
 
     lines.extend([
         '}',

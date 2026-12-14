@@ -147,61 +147,54 @@ class OperationSpec:
 
 @dataclass(frozen=True)
 class ProviderCallbacks:
-    """C callback function names wired into `PyJitProviderSpec`."""
+    """C callback function names wired into ABI v8 `PyJitProviderSpec`."""
     prepare_region: str
     lower_guards: str
     lower_region: str
-    run_guards: str
-    run_region: str
+    execute: str
     destroy_contract: str
     destroy_guard_plan: str
     destroy_exec_plan: str
-    run_guarded_region: str | None = None
-    run_store_region: str | None = None
-    prepare_counted_loop: str | None = None
-    run_counted_loop: str | None = None
-    destroy_loop_plan: str | None = None
+    recognize: str | None = None
+    project_semantics: str | None = None
+    prepare_loop: str | None = None
+    resolve_subscript: str | None = None
 
     def __post_init__(self):
         required = (
             'prepare_region', 'lower_guards', 'lower_region',
-            'run_guards', 'run_region', 'destroy_contract',
+            'execute', 'destroy_contract',
             'destroy_guard_plan', 'destroy_exec_plan',
         )
         for attr in required:
             _c_ident(getattr(self, attr), f'callback {attr}')
-        optional = (
-            'run_guarded_region', 'run_store_region',
-            'prepare_counted_loop', 'run_counted_loop', 'destroy_loop_plan',
-        )
+        optional = ('recognize', 'project_semantics', 'prepare_loop', 'resolve_subscript')
         for attr in optional:
             val = getattr(self, attr)
             if val is not None:
                 _c_ident(val, f'callback {attr}')
-        loop_cbs = (self.prepare_counted_loop, self.run_counted_loop, self.destroy_loop_plan)
-        if any(loop_cbs) and not all(loop_cbs):
-            raise ValueError(
-                'counted-loop callbacks (prepare_counted_loop, run_counted_loop, '
-                'destroy_loop_plan) must be specified together or all omitted'
-            )
 
 
 @dataclass(frozen=True)
 class ProviderAbiSpec:
-    """Top-level declarative ABI v5 contract for a CrossJIT Provider."""
+    """Top-level declarative ABI v8 contract for a CrossJIT Provider."""
     prefix: str
     provider_name: str
     operations: tuple[OperationSpec, ...]
     callbacks: ProviderCallbacks
-    abi_version: int = 5
+    abi_version: int = 8
     supports_single_node_regions: bool = False
+    supports_store_fusion: bool = False
+    supports_counted_loops: bool = False
 
     def __post_init__(self):
         _c_ident(self.prefix, 'prefix')
         if not self.provider_name:
             raise ValueError('provider_name must be non-empty')
-        if self.abi_version not in (4, 5):
+        if self.abi_version != 8:
             raise ValueError(f'unsupported CrossJIT ABI version: {self.abi_version}')
+        if self.supports_counted_loops and self.callbacks.prepare_loop is None:
+            raise ValueError('supports_counted_loops requires callbacks.prepare_loop')
         if not self.operations:
             raise ValueError('ProviderAbiSpec requires at least one operation')
         names = [op.name for op in self.operations]

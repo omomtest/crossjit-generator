@@ -31,6 +31,11 @@ CJ_OP_MAXIMUM = 6
 CJ_OP_SQRT = 7
 CJ_OP_SQUARE = 8
 CJ_OP_ABS = 9
+CJ_OP_EXP = 10
+CJ_OP_TANH = 11
+
+CJ_STEP_KERNEL = 1
+CJ_STEP_EXT_CALL = 2
 
 CJ_DTYPE_F64 = 0
 CJ_DTYPE_F32 = 1
@@ -58,7 +63,36 @@ class CjTierBKernelKey(ctypes.Structure):
         ('contig_input_mask', ctypes.c_uint32),
         ('out_is_contig', ctypes.c_uint8),
         ('is_2d', ctypes.c_uint8),
+        ('allow_out_alias', ctypes.c_uint8),
+        ('loop_carried_input', ctypes.c_uint8),
+        ('is_reduction', ctypes.c_uint8),
+        ('is_scalar_ordered', ctypes.c_uint8),
     ]
+
+
+CjExtCallFn = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+
+
+class CjGraphStepDesc(ctypes.Structure):
+    _fields_ = [
+        ('kind', ctypes.c_uint8),
+        ('kernel', CjTierBKernelKey),
+    ]
+
+
+class CjGraphStepRuntime(ctypes.Structure):
+    _fields_ = [
+        ('ext_fn', ctypes.c_void_p),
+        ('ext_args', ctypes.c_void_p),
+        ('inputs', ctypes.POINTER(ctypes.c_void_p)),
+        ('strides', ctypes.POINTER(ctypes.c_ssize_t)),
+        ('out', ctypes.c_void_p),
+        ('out_stride', ctypes.c_ssize_t),
+        ('size', ctypes.c_ssize_t),
+    ]
+
+
+CjGraphFn = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(CjGraphStepRuntime))
 
 
 CjTierBRowFn = ctypes.CFUNCTYPE(
@@ -107,6 +141,8 @@ def llvm_lib(tmp_path_factory):
     lib.cj_tierb_get_or_compile.restype = ctypes.c_void_p
     lib.cj_tierb_get_or_compile_2d.argtypes = [ctypes.POINTER(CjTierBKernelKey)]
     lib.cj_tierb_get_or_compile_2d.restype = ctypes.c_void_p
+    lib.cj_tierb_compile_graph.argtypes = [ctypes.POINTER(CjGraphStepDesc), ctypes.c_uint8]
+    lib.cj_tierb_compile_graph.restype = ctypes.c_void_p
     return lib
 
 
@@ -227,3 +263,171 @@ def test_llvm_integer_dag_and_2d_sunk_loop(llvm_lib, dtype_kind, ctype, elem_byt
 
     for i in range(n):
         assert out_buf[i] == (a_buf[i] + b_buf[i]) * 3
+
+
+def test_llvm_2d_loop_over_dag_inplace_accumulation(llvm_lib):
+    # Generic 2D Loop-over-DAG (syr2k-style):
+    # for k in range(M):
+    #     c[m] += A[m, k] * alpha * B[i, k] + B[m, k] * alpha * A[i, k]
+    # Inputs: 0=c(out), 1=A_col, 2=B_sc, 3=B_col, 4=A_sc, 5=alpha
+    key = CjTierBKernelKey()
+    key.nodes[0] = CjKernelNode(op=CJ_OP_MULTIPLY, left=1, right=5, output=6)
+    key.nodes[1] = CjKernelNode(op=CJ_OP_MULTIPLY, left=6, right=2, output=7)
+    key.nodes[2] = CjKernelNode(op=CJ_OP_MULTIPLY, left=3, right=5, output=8)
+    key.nodes[3] = CjKernelNode(op=CJ_OP_MULTIPLY, left=8, right=4, output=9)
+    key.nodes[4] = CjKernelNode(op=CJ_OP_ADD, left=7, right=9, output=10)
+    key.nodes[5] = CjKernelNode(op=CJ_OP_ADD, left=0, right=10, output=11)
+    key.node_count = 6
+    key.input_count = 6
+    key.output_slot = 11
+    key.dtype_kind = CJ_DTYPE_F64
+    key.scalar_mask = (1 << 2) | (1 << 4) | (1 << 5)
+    key.contig_input_mask = (1 << 0)
+    key.out_is_contig = 1
+    key.is_2d = 1
+    key.allow_out_alias = 1
+
+    fn_addr = llvm_lib.cj_tierb_get_or_compile_2d(ctypes.byref(key))
+    assert fn_addr, 'failed to compile 2D Loop-over-DAG in-place kernel'
+    fn = CjTierB2DFn(fn_addr)
+
+    N, M = 10, 7
+    row_i = 6
+    m_len = row_i + 1
+    alpha = ctypes.c_double(1.5)
+    A = (ctypes.c_double * (N * M))(*(float((r * 3 + c + 1) % 11) for r in range(N) for c in range(M)))
+    B = (ctypes.c_double * (N * M))(*(float((r * 5 + c + 2) % 13) for r in range(N) for c in range(M)))
+    c_got = (ctypes.c_double * m_len)(*(float(m + 1) for m in range(m_len)))
+    c_ref = [float(m + 1) for m in range(m_len)]
+
+    for k in range(M):
+        a0 = 1.5 * B[row_i * M + k]
+        a1 = 1.5 * A[row_i * M + k]
+        for m in range(m_len):
+            c_ref[m] += A[m * M + k] * a0 + B[m * M + k] * a1
+
+    inputs = (ctypes.c_void_p * 6)(
+        ctypes.addressof(c_got),
+        ctypes.addressof(A),
+        ctypes.addressof(B) + row_i * M * 8,
+        ctypes.addressof(B),
+        ctypes.addressof(A) + row_i * M * 8,
+        ctypes.addressof(alpha),
+    )
+    in_st = (ctypes.c_ssize_t * 6)(8, M * 8, 0, M * 8, 0, 0)
+    out_st = (ctypes.c_ssize_t * 6)(0, 8, 8, 8, 8, 0)
+    fn(inputs, in_st, out_st, ctypes.addressof(c_got), 8, 0, M, m_len)
+
+    for m in range(m_len):
+        assert abs(c_got[m] - c_ref[m]) < 1e-12, f'm={m}: got {c_got[m]} vs ref {c_ref[m]}'
+
+
+def test_llvm_loop_carried_recurrence_and_tanh_reduction(llvm_lib):
+    # 1) Register-carried recurrence: a[k] = (a[k] + prev) / 9.0
+    key = CjTierBKernelKey()
+    key.nodes[0] = CjKernelNode(op=CJ_OP_ADD, left=0, right=1, output=3)
+    key.nodes[1] = CjKernelNode(op=CJ_OP_TRUE_DIVIDE, left=3, right=2, output=4)
+    key.node_count = 2
+    key.input_count = 3
+    key.output_slot = 4
+    key.dtype_kind = CJ_DTYPE_F64
+    key.scalar_mask = (1 << 1) | (1 << 2)
+    key.contig_input_mask = (1 << 0)
+    key.out_is_contig = 1
+    key.allow_out_alias = 1
+    key.loop_carried_input = 2  # slot 1 = prev
+
+    fn_addr = llvm_lib.cj_tierb_get_or_compile(ctypes.byref(key))
+    assert fn_addr, 'failed to compile recurrence kernel'
+    fn = CjTierBRowFn(fn_addr)
+
+    n = 16
+    arr = (ctypes.c_double * n)(*(float(i + 1) for i in range(n)))
+    ref = [float(i + 1) for i in range(n)]
+    for k in range(1, n):
+        ref[k] = (ref[k] + ref[k - 1]) / 9.0
+
+    c_val = ctypes.c_double(9.0)
+    base_ptr = ctypes.addressof(arr) + 8
+    prev_ptr = ctypes.addressof(arr)
+    inputs = (ctypes.c_void_p * 3)(base_ptr, prev_ptr, ctypes.addressof(c_val))
+    strides = (ctypes.c_ssize_t * 3)(8, 0, 0)
+    fn(inputs, strides, base_ptr, 8, n - 1)
+    for k in range(n):
+        assert abs(arr[k] - ref[k]) < 1e-13
+
+    # 2) Scalar reduction with tanh: acc += tanh(x[k])
+    rkey = CjTierBKernelKey()
+    rkey.nodes[0] = CjKernelNode(op=CJ_OP_TANH, left=0, right=0, output=2)
+    rkey.nodes[1] = CjKernelNode(op=CJ_OP_ADD, left=1, right=2, output=3)
+    rkey.node_count = 2
+    rkey.input_count = 2
+    rkey.output_slot = 3
+    rkey.dtype_kind = CJ_DTYPE_F64
+    rkey.scalar_mask = (1 << 1)
+    rkey.contig_input_mask = (1 << 0)
+    rkey.loop_carried_input = 2
+    rkey.is_reduction = 1
+    rkey.is_scalar_ordered = 1
+
+    rfn_addr = llvm_lib.cj_tierb_get_or_compile(ctypes.byref(rkey))
+    assert rfn_addr, 'failed to compile tanh reduction kernel'
+    rfn = CjTierBRowFn(rfn_addr)
+
+    x_buf = (ctypes.c_double * n)(*(0.1 * i - 0.5 for i in range(n)))
+    acc_in = ctypes.c_double(1.25)
+    acc_out = ctypes.c_double(0.0)
+    rinputs = (ctypes.c_void_p * 2)(ctypes.addressof(x_buf), ctypes.addressof(acc_in))
+    rstrides = (ctypes.c_ssize_t * 2)(8, 0)
+    rfn(rinputs, rstrides, ctypes.addressof(acc_out), 0, n)
+    expected_acc = 1.25 + sum(math.tanh(0.1 * i - 0.5) for i in range(n))
+    assert abs(acc_out.value - expected_acc) < 1e-13
+
+
+def test_llvm_mixed_graph_ext_call_plus_fused_kernel(llvm_lib):
+    # Step 0: External native call (simulating BLAS dgemm writing tmp)
+    # Step 1: Fused LLVM kernel: out = exp(tmp) + bias
+    n = 12
+    tmp_buf = (ctypes.c_double * n)()
+    bias_buf = (ctypes.c_double * n)(*(float(i) * 0.25 for i in range(n)))
+    out_buf = (ctypes.c_double * n)()
+
+    @CjExtCallFn
+    def fake_blas_step(_args):
+        for i in range(n):
+            tmp_buf[i] = 0.1 * (i + 1)
+        return 1
+
+    steps_desc = (CjGraphStepDesc * 2)()
+    steps_desc[0].kind = CJ_STEP_EXT_CALL
+    steps_desc[1].kind = CJ_STEP_KERNEL
+    k = steps_desc[1].kernel
+    k.nodes[0] = CjKernelNode(op=CJ_OP_EXP, left=0, right=0, output=2)
+    k.nodes[1] = CjKernelNode(op=CJ_OP_ADD, left=2, right=1, output=3)
+    k.node_count = 2
+    k.input_count = 2
+    k.output_slot = 3
+    k.dtype_kind = CJ_DTYPE_F64
+    k.contig_input_mask = 0b11
+    k.out_is_contig = 1
+
+    gfn_addr = llvm_lib.cj_tierb_compile_graph(steps_desc, 2)
+    assert gfn_addr, 'failed to compile mixed CjGraphFn'
+    gfn = CjGraphFn(gfn_addr)
+
+    rt = (CjGraphStepRuntime * 2)()
+    rt[0].ext_fn = ctypes.cast(fake_blas_step, ctypes.c_void_p)
+    rt[0].ext_args = None
+    in_ptrs = (ctypes.c_void_p * 2)(ctypes.addressof(tmp_buf), ctypes.addressof(bias_buf))
+    in_st = (ctypes.c_ssize_t * 2)(8, 8)
+    rt[1].inputs = in_ptrs
+    rt[1].strides = in_st
+    rt[1].out = ctypes.addressof(out_buf)
+    rt[1].out_stride = 8
+    rt[1].size = n
+
+    rc = gfn(rt)
+    assert rc == 1
+    for i in range(n):
+        want = math.exp(0.1 * (i + 1)) + i * 0.25
+        assert abs(out_buf[i] - want) < 1e-12
